@@ -94,6 +94,7 @@ export interface MusicItem {
   lastFmUrl?: string;
   lastFmListeners?: number;
   lastFmEnrichedAt?: string;
+  importedAt?: string;
   createdAt: any;
   updatedAt: any;
 }

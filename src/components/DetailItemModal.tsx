@@ -3,13 +3,14 @@ import { motion, AnimatePresence } from 'motion/react';
 import { 
   X, Music, Search, Star, ExternalLink, Trash2, RefreshCw, 
   Volume2, Repeat, Play, Pause, Scissors, Plus, Link2, 
-  MessageSquare, Sparkles, Download, FileText, Copy, Check, Radio, Palette, Upload, Tag
+  MessageSquare, Sparkles, Download, FileText, Copy, Check, Radio, Palette, Upload, Tag, Calendar
 } from 'lucide-react';
 import { MusicItem, TagCluster, AudioSegment, LastFmSettings } from '../types';
 import { cn } from '../lib/utils';
 import { getClusterColor } from '../lib/clusterColors';
 import { fetchItemArtwork, getTimeframeShortLabel, getTimeframeFullLabel } from '../lib/lastfm';
 import { formatAudioDuration, formatPreciseTime } from '../lib/audioDb';
+import { formatImportedDateLabel, formatImportedDateShort, formatImportedDateTooltip, resolveItemImportDate } from '../lib/importUtils';
 import { PreciseTimeInput } from './PreciseTimeInput';
 import { ArtistPicker } from './ArtistPicker';
 
@@ -98,6 +99,7 @@ export const formatSingleItemJSON = (item: MusicItem, activeClusters: TagCluster
     },
     curationNotes: item.notes || '',
     aiAnalyzed: Boolean(item.aiAnalyzed),
+    importedAt: resolveItemImportDate(item),
   };
   return JSON.stringify(payload, null, 2);
 };
@@ -109,6 +111,7 @@ export const formatSingleItemMarkdown = (item: MusicItem, activeClusters: TagClu
   if (item.parentName) md += `**Parent/Artist**: ${item.parentName}\n`;
   if (item.creator) md += `**Curator**: ${item.creator}\n`;
   md += `**Link**: ${item.url}\n`;
+  md += `**Imported In**: ${formatImportedDateShort(undefined, item)}\n`;
   if (item.relevance !== undefined) md += `**Relevance**: ${item.relevance}%\n`;
   if (item.familiarity !== undefined) md += `**Familiarity**: ${item.familiarity}%\n`;
   if (item.lastFmPlaycount !== undefined) md += `**Last.fm Scrobbles**: ${item.lastFmPlaycount}\n`;
@@ -784,6 +787,17 @@ export const DetailItemModal: React.FC<DetailItemModalProps> = ({
 
         {/* Right Metadata Editor */}
         <div className="flex-1 p-6 md:p-8 overflow-y-auto overflow-x-hidden space-y-6 md:space-y-8 min-w-0">
+          {/* Import Date Badge */}
+          <div className="flex flex-wrap items-center gap-2 pr-24">
+            <div
+              className="inline-flex items-center gap-1.5 px-3 py-1 rounded-lg bg-brand-bg/80 border border-brand-border/80 text-xs font-mono text-brand-muted"
+              title={formatImportedDateTooltip(item)}
+            >
+              <Calendar className="h-3.5 w-3.5 text-brand-accent shrink-0" />
+              <span>{formatImportedDateLabel(item)}</span>
+            </div>
+          </div>
+
           {/* AI Analysis Status */}
           {item.type === 'playlist' && (
             <div className={cn(

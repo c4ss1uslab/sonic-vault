@@ -12,13 +12,14 @@ import {
   setDoc,
   getDoc,
   getDocs,
-  orderBy 
+  orderBy,
+  writeBatch
 } from 'firebase/firestore';
 import { onAuthStateChanged, signInWithPopup, signInWithRedirect, getRedirectResult, GoogleAuthProvider, signOut, User } from 'firebase/auth';
 import { auth, db, handleFirestoreError, OperationType, deepCleanForFirestore } from './lib/firebase';
 import { getDocFromServer, doc as firestoreDoc } from 'firebase/firestore';
 import { MusicItem, ItemType, TagCluster, LastFmSettings, AudioSegment, ListenLogEntry } from './types';
-import { AudioWaveform, Library, Plus, Search, Filter, LogOut, Music, User as UserIcon, Disc, ListMusic, Tag, Star, ChevronRight, ChevronLeft, ChevronDown, ChevronUp, PanelLeftClose, PanelLeftOpen, Menu, Share2, Download, Trash2, X, ExternalLink, Upload, FileSpreadsheet, CheckSquare, Square, Edit3, Image as ImageIcon, RefreshCw, Sparkles, Layers, HelpCircle, Minus, GripVertical, ArrowUp, ArrowDown, Move, LayoutGrid, Grid3x3, LayoutList, Globe, RotateCcw, FileText, Copy, Check, Radio, Palette, Clock, Volume2, VolumeX, Volume1, Play, Pause, Repeat, Repeat1, Headphones, Mic, MessageSquare, Paperclip, Link2, Unlink, Music2, Scissors, Pencil, FolderSync, LayoutDashboard } from 'lucide-react';
+import { AudioWaveform, Library, Plus, Search, Filter, LogOut, Music, User as UserIcon, Disc, ListMusic, Tag, Star, ChevronRight, ChevronLeft, ChevronDown, ChevronUp, PanelLeftClose, PanelLeftOpen, Menu, Share2, Download, Trash2, X, ExternalLink, Upload, FileSpreadsheet, CheckSquare, Square, Edit3, Image as ImageIcon, RefreshCw, Sparkles, Layers, HelpCircle, Minus, GripVertical, ArrowUp, ArrowDown, Move, LayoutGrid, Grid3x3, LayoutList, Globe, RotateCcw, FileText, Copy, Check, Radio, Palette, Clock, Volume2, VolumeX, Volume1, Play, Pause, Repeat, Repeat1, Headphones, Mic, MessageSquare, Paperclip, Link2, Unlink, Music2, Scissors, Pencil, FolderSync, LayoutDashboard, Calendar, AlertTriangle } from 'lucide-react';
 import { motion, AnimatePresence } from 'framer-motion';
 import { cn } from './lib/utils';
 import { parseMusicLinks, parsePlaylistSpreadsheet, parseAlbumSpreadsheet, analyzeItem, AVAILABLE_MODELS, clusterTagsWithAI } from './lib/gemini';
@@ -33,6 +34,16 @@ import { AudioSyncModal } from './components/AudioSyncModal';
 import { getClusterColor, CLUSTER_COLOR_PALETTE } from './lib/clusterColors';
 import { enrichArtistFromLastFm, enrichTrackFromLastFm, enrichAlbumFromLastFm, fetchItemArtwork, fetchArtistPicture, fetchAlbumCover, fetchTrackCover, getTimeframeShortLabel, getTimeframeFullLabel } from './lib/lastfm';
 import { getAudioBlob, saveAudioBlob, deleteAudioBlob, synthesizeDemoAudio, formatAudioDuration, formatPreciseTime, parseTimeToSeconds, getAudioKeyCandidates, getCanonicalAudioKey, getStoredAudioIds, saveAudioFile, getAudioDuration } from './lib/audioDb';
+import {
+  resolveItemImportDate,
+  formatImportedDateShort,
+  formatImportedDateLabel,
+  formatImportedDateTooltip,
+  formatLastImportTimestamp,
+  findDuplicateMusicItem,
+  partitionImportLinksInput,
+  parseFlexibleTimestamp,
+} from './lib/importUtils';
 import * as XLSX from 'xlsx';
 import ReactMarkdown from 'react-markdown';
 import { INITIAL_DEMO_ITEMS, INITIAL_DEMO_CLUSTERS } from './data/demoDataset';
@@ -174,6 +185,7 @@ export const formatExportJSON = (itemsToExport: MusicItem[], activeClusters: Tag
       // Curation notes
       curationNotes: item.notes || '',
       aiAnalyzed: Boolean(item.aiAnalyzed),
+      importedAt: resolveItemImportDate(item),
       createdAt: item.createdAt || null,
       updatedAt: item.updatedAt || null,
     };
@@ -207,6 +219,7 @@ export const formatExportMarkdown = (itemsToExport: MusicItem[], activeClusters:
     let sec = `### ${idx + 1}. ${item.name}\n\n`;
     sec += `- **Type**: \`${item.type}\`\n`;
     if (item.url) sec += `- **URL**: [Open Link](${item.url})\n`;
+    sec += `- **Imported In**: ${formatImportedDateShort(undefined, item)}\n`;
     if (item.subtitle) sec += `- **Subtitle**: ${item.subtitle}\n`;
     if (item.parentName) sec += `- **Parent / Artist**: ${item.parentName}\n`;
     if (item.creator) {
@@ -871,6 +884,24 @@ export default function App() {
   const [importType, setImportType] = useState<'links' | 'playlists_sheet' | 'albums_sheet'>('links');
   const [importFile, setImportFile] = useState<File | null>(null);
   const [importProgress, setImportProgress] = useState({ current: 0, total: 0 });
+  const [lastLinksImportAt, setLastLinksImportAt] = useState<string | null>(() => {
+    try {
+      return localStorage.getItem('sonic_vault_last_links_import_cached') || null;
+    } catch {
+      return null;
+    }
+  });
+  const [userSettingsLoaded, setUserSettingsLoaded] = useState(false);
+  const [importSummary, setImportSummary] = useState<{
+    addedCount: number;
+    skippedDuplicates: { name: string; type?: string; url?: string; matchedName?: string }[];
+    importedAt: string;
+  } | null>(null);
+  const [importBanner, setImportBanner] = useState<{
+    addedCount: number;
+    skippedCount: number;
+    importedAt: string;
+  } | null>(null);
   const [connectionError, setConnectionError] = useState(false);
   const [isAnalyzing, setIsAnalyzing] = useState(false);
   const [analyzingId, setAnalyzingId] = useState<string | null>(null);
@@ -1924,13 +1955,15 @@ export default function App() {
       await saveAudioBlob(audioStorageKey, audioFile);
     }
 
+    const nowIso = new Date().toISOString();
     const payload: Partial<MusicItem> = {
       ...excerptData,
       id: newId,
       type: 'excerpt',
       userId: user ? user.uid : 'demo-guest',
-      createdAt: isDemoMode ? new Date().toISOString() : (serverTimestamp() as any),
-      updatedAt: isDemoMode ? new Date().toISOString() : (serverTimestamp() as any),
+      importedAt: nowIso,
+      createdAt: isDemoMode ? nowIso : (serverTimestamp() as any),
+      updatedAt: isDemoMode ? nowIso : (serverTimestamp() as any),
     };
 
     if (audioStorageKey) {
@@ -2107,7 +2140,9 @@ export default function App() {
           if (parsedSettings.customClusters) setCustomClusters(parsedSettings.customClusters);
           if (parsedSettings.aiClusters) setAiClusters(parsedSettings.aiClusters);
           if (parsedSettings.lowPriorityTags) setLowPriorityTags(parsedSettings.lowPriorityTags);
+          if (parsedSettings.lastLinksImportAt) setLastLinksImportAt(parsedSettings.lastLinksImportAt);
         }
+        setUserSettingsLoaded(true);
         setLoading(false);
         return;
       } catch (e) {
@@ -2121,6 +2156,7 @@ export default function App() {
       setCustomClusters(loadedSnapshot.customClusters);
       setAiClusters(loadedSnapshot.aiClusters);
       setLowPriorityTags(loadedSnapshot.lowPriorityTags);
+      setUserSettingsLoaded(true);
       setLoading(false);
       return;
     }
@@ -2129,8 +2165,15 @@ export default function App() {
     setCustomClusters(INITIAL_DEMO_CLUSTERS);
     setAiClusters(null);
     setLowPriorityTags([]);
+    setUserSettingsLoaded(true);
     setLoading(false);
   };
+
+  useEffect(() => {
+    if (!importBanner) return;
+    const t = setTimeout(() => setImportBanner(null), 10000);
+    return () => clearTimeout(t);
+  }, [importBanner]);
 
   const handleExitDemoMode = () => {
     setIsDemoMode(false);
@@ -2140,6 +2183,10 @@ export default function App() {
     setAiClusters(null);
     setCustomClusters([]);
     setLowPriorityTags([]);
+    setUserSettingsLoaded(false);
+    setLastLinksImportAt(null);
+    backfilledLastImportRef.current = false;
+    backfilledImportDateRef.current.clear();
     signOut(auth).catch(() => {});
   };
 
@@ -2297,6 +2344,7 @@ export default function App() {
     tagMatchStrategy: 'and' | 'or';
     lastFmSettings: LastFmSettings;
     prioritizeStarSearchFirst: boolean;
+    lastLinksImportAt: string;
   }>) => {
     if (isDemoMode) {
       try {
@@ -2320,6 +2368,7 @@ export default function App() {
       if (updates.preferredAIModel !== undefined) payload.preferredAIModel = updates.preferredAIModel;
       if (updates.tagMatchStrategy !== undefined) payload.tagMatchStrategy = updates.tagMatchStrategy;
       if (updates.prioritizeStarSearchFirst !== undefined) payload.prioritizeStarSearchFirst = updates.prioritizeStarSearchFirst;
+      if (updates.lastLinksImportAt !== undefined) payload.lastLinksImportAt = updates.lastLinksImportAt;
       if (updates.lastFmSettings !== undefined) {
         // Sanitize lastFmSettings to avoid undefined values
         const lfm = updates.lastFmSettings;
@@ -2443,6 +2492,7 @@ export default function App() {
               if (!tagSources[clean]) tagSources[clean] = 'lastfm';
             });
 
+            const nowIso = new Date().toISOString();
             const newItem: MusicItem = {
               id: `demo-lastfm-${Date.now()}-${idx}`,
               userId: 'demo-guest',
@@ -2466,9 +2516,10 @@ export default function App() {
               lastFmPeriod: item.lastFmPeriod,
               lastFmUrl: item.lastFmUrl,
               lastFmListeners: item.lastFmListeners,
-              lastFmEnrichedAt: item.lastFmEnrichedAt || new Date().toISOString(),
-              createdAt: new Date().toISOString(),
-              updatedAt: new Date().toISOString(),
+              lastFmEnrichedAt: item.lastFmEnrichedAt || nowIso,
+              importedAt: nowIso,
+              createdAt: nowIso,
+              updatedAt: nowIso,
             };
             updatedList = [newItem, ...updatedList];
           }
@@ -2558,6 +2609,7 @@ export default function App() {
           if (!tagSources[clean]) tagSources[clean] = 'lastfm';
         });
 
+        const nowIso = new Date().toISOString();
         const payload: any = {
           userId: user.uid,
           name: item.name || 'Untitled',
@@ -2570,6 +2622,7 @@ export default function App() {
           tags: itemTags,
           tagSources,
           notes: item.notes || '',
+          importedAt: nowIso,
           createdAt: serverTimestamp(),
           updatedAt: serverTimestamp(),
         };
@@ -2738,12 +2791,21 @@ export default function App() {
             localStorage.setItem('sonic_vault_lastfm_cached', JSON.stringify(data.lastFmSettings));
           } catch (e) {}
         }
+        if (data.lastLinksImportAt !== undefined) {
+          setLastLinksImportAt(data.lastLinksImportAt);
+          try {
+            localStorage.setItem(`sonic_vault_last_links_import_${user.uid}`, data.lastLinksImportAt);
+            localStorage.setItem('sonic_vault_last_links_import_cached', data.lastLinksImportAt);
+          } catch (e) {}
+        }
+        setUserSettingsLoaded(true);
       } else {
         // Migration: If no Firestore settings exist yet, migrate local storage to Firestore
         const savedClusters = localStorage.getItem(`sonic_vault_clusters_${user.uid}`);
         const savedCustom = localStorage.getItem(`sonic_vault_custom_clusters_${user.uid}`);
         const savedLow = localStorage.getItem(`sonic_vault_low_priority_tags_${user.uid}`);
         const savedLastFm = localStorage.getItem(`sonic_vault_lastfm_${user.uid}`);
+        const savedLastImport = localStorage.getItem(`sonic_vault_last_links_import_${user.uid}`);
 
         let initAiClusters: TagCluster[] | null = null;
         let initCustomClusters: TagCluster[] = [];
@@ -2763,11 +2825,12 @@ export default function App() {
           try { initLastFm = JSON.parse(savedLastFm); } catch (e) {}
         }
 
-        if (savedClusters || savedCustom || savedLow || savedLastFm) {
+        if (savedClusters || savedCustom || savedLow || savedLastFm || savedLastImport) {
           setAiClusters(initAiClusters);
           setCustomClusters(initCustomClusters);
           setLowPriorityTags(initLowPriority);
           if (initLastFm) setLastFmSettings(initLastFm);
+          if (savedLastImport) setLastLinksImportAt(savedLastImport);
         }
 
         saveUserSettings({
@@ -2777,7 +2840,9 @@ export default function App() {
           preferredAIModel: 'gemini-2.0-flash',
           tagMatchStrategy: 'or',
           lastFmSettings: initLastFm,
+          ...(savedLastImport ? { lastLinksImportAt: savedLastImport } : {}),
         });
+        setUserSettingsLoaded(true);
       }
     }, (error) => {
       console.error('UserSettings snapshot error:', error);
@@ -2819,6 +2884,8 @@ export default function App() {
   }, [user, isDemoMode]);
 
   const migratedItemsRef = useRef<Set<string>>(new Set());
+  const backfilledImportDateRef = useRef<Set<string>>(new Set());
+  const backfilledLastImportRef = useRef<boolean>(false);
 
   useEffect(() => {
     if (!user || isDemoMode || items.length === 0) return;
@@ -2882,6 +2949,94 @@ export default function App() {
     migrateOldFavorites();
   }, [user, items]);
 
+  // Retroactively apply `importedAt` to existing items (using createdAt if available, otherwise today's date)
+  useEffect(() => {
+    if (!user || items.length === 0) return;
+
+    const missingImportItems = items.filter(
+      (item) => !item.importedAt && !backfilledImportDateRef.current.has(item.id)
+    );
+    if (missingImportItems.length === 0) return;
+
+    const todayIso = new Date().toISOString();
+    missingImportItems.forEach((item) => backfilledImportDateRef.current.add(item.id));
+
+    if (isDemoMode) {
+      setItems((prev) => {
+        const next = prev.map((item) =>
+          item.importedAt
+            ? item
+            : { ...item, importedAt: resolveItemImportDate(item, todayIso) }
+        );
+        try {
+          localStorage.setItem('sonic_vault_demo_session_items', JSON.stringify(next));
+        } catch (e) {}
+        return next;
+      });
+      return;
+    }
+
+    const runBackfill = async () => {
+      const CHUNK_SIZE = 400;
+      for (let i = 0; i < missingImportItems.length; i += CHUNK_SIZE) {
+        const chunk = missingImportItems.slice(i, i + CHUNK_SIZE);
+        try {
+          const batch = writeBatch(db);
+          for (const item of chunk) {
+            const resolvedImportedAt = resolveItemImportDate(item, todayIso);
+            batch.update(doc(db, 'musicItems', item.id), {
+              importedAt: resolvedImportedAt,
+              updatedAt: serverTimestamp(),
+            });
+          }
+          await batch.commit();
+        } catch (batchErr) {
+          console.warn('Batch importedAt backfill fallback to individual updates:', batchErr);
+          for (const item of chunk) {
+            const resolvedImportedAt = resolveItemImportDate(item, todayIso);
+            try {
+              await updateDoc(doc(db, 'musicItems', item.id), {
+                importedAt: resolvedImportedAt,
+                updatedAt: serverTimestamp(),
+              });
+            } catch (e) {
+              console.warn('Failed importedAt backfill for item', item.id, e);
+            }
+          }
+        }
+      }
+    };
+
+    runBackfill();
+  }, [user, isDemoMode, items]);
+
+  // Retroactively record `lastLinksImportAt` if not yet set in userSettings
+  useEffect(() => {
+    if (!user || !userSettingsLoaded || backfilledLastImportRef.current) return;
+    if (lastLinksImportAt) {
+      backfilledLastImportRef.current = true;
+      return;
+    }
+
+    backfilledLastImportRef.current = true;
+    const todayIso = new Date().toISOString();
+    let latestMs: number | null = null;
+    for (const item of items) {
+      const candidateIso = resolveItemImportDate(item, '');
+      const ms = parseFlexibleTimestamp(candidateIso);
+      if (ms !== null && (latestMs === null || ms > latestMs)) {
+        latestMs = ms;
+      }
+    }
+    const inferredIso = latestMs !== null ? new Date(latestMs).toISOString() : todayIso;
+    setLastLinksImportAt(inferredIso);
+    try {
+      localStorage.setItem(`sonic_vault_last_links_import_${user.uid}`, inferredIso);
+      localStorage.setItem('sonic_vault_last_links_import_cached', inferredIso);
+    } catch (e) {}
+    saveUserSettings({ lastLinksImportAt: inferredIso });
+  }, [user, userSettingsLoaded, lastLinksImportAt, items]);
+
   const handleLogin = async () => {
     setAuthError(null);
     setIsSigningIn(true);
@@ -2935,13 +3090,21 @@ export default function App() {
     }
   };
 
+  // Live preview of duplicate URLs in the Import Links textarea
+  const linkInputDuplicatePreview = useMemo(() => {
+    if (importType !== 'links' || !importLinks.trim()) return null;
+    return partitionImportLinksInput(importLinks, items);
+  }, [importType, importLinks, items]);
+
   const handleImport = async () => {
     const hasInput = importType === 'links' ? importLinks.trim() : (importFile || importLinks.trim());
     if (!hasInput || !user) return;
-    
+
     setIsImporting(true);
     setImportProgress({ current: 0, total: 0 });
+    setImportSummary(null);
     const path = 'musicItems';
+    const importTimestampIso = new Date().toISOString();
 
     const parseDurationRaw = (str: any): number => {
       if (typeof str === 'number') return str;
@@ -2963,20 +3126,19 @@ export default function App() {
     };
 
     try {
-      let finalParsed: any[] = [];
+      const candidates: any[] = [];
+      const skippedDuplicates: { name: string; type?: string; url?: string; matchedName?: string }[] = [];
 
       if (importType !== 'links' && importFile) {
         const buffer = await importFile.arrayBuffer();
         const workbook = XLSX.read(buffer);
         const worksheet = workbook.Sheets[workbook.SheetNames[0]];
         const jsonData = XLSX.utils.sheet_to_json(worksheet, { header: 1 }) as any[][];
-        
+
         const rows = jsonData.filter(row => row.some(cell => cell !== null && cell !== undefined && cell !== ''));
         const firstRow = rows[0]?.map(c => String(c).toLowerCase()) || [];
         const hasHeader = firstRow.some(c => c.includes('url') || c.includes('name') || c.includes('artist'));
         const dataRows = hasHeader ? rows.slice(1) : rows;
-        
-        setImportProgress({ current: 0, total: dataRows.length });
 
         for (let i = 0; i < dataRows.length; i++) {
           const row = dataRows[i];
@@ -3006,137 +3168,146 @@ export default function App() {
               parentName: String(row[4] || ''),
               artistUrl: String(row[5] || ''),
               type: 'album',
-              tags: [], // Ensure tags is present
+              tags: [],
               aiAnalyzed: false
             };
           }
 
-          if (item.url) {
-            if (isDemoMode) {
-              // Store locally for demo mode
-            } else {
-              await addDoc(collection(db, path), deepCleanForFirestore({
-                ...item,
-                userId: user.uid,
-                rating: 0,
-                notes: '',
-                createdAt: serverTimestamp(),
-                updatedAt: serverTimestamp(),
-              }));
-            }
-          }
-          
-          if (i % 5 === 0 || i === dataRows.length - 1) {
-            setImportProgress({ current: i + 1, total: dataRows.length });
+          if (item.url || (item.name && !item.name.startsWith('Untitled'))) {
+            candidates.push(item);
           }
         }
       } else {
         if (importType === 'links') {
-          finalParsed = await parseMusicLinks(importLinks, preferredAIModel);
-        } else if (importType === 'playlists_sheet') {
-          finalParsed = await parsePlaylistSpreadsheet(importLinks, preferredAIModel);
-        } else if (importType === 'albums_sheet') {
-          finalParsed = await parseAlbumSpreadsheet(importLinks, preferredAIModel);
-        }
+          // Pre-filter exact URL duplicates before calling Gemini
+          const partitioned = partitionImportLinksInput(importLinks, items);
+          for (const dup of partitioned.preMatchedDuplicates) {
+            skippedDuplicates.push({
+              name: dup.matchedItem.name,
+              type: dup.matchedItem.type,
+              url: dup.url,
+              matchedName: dup.matchedItem.name,
+            });
+          }
+          for (const dupUrl of partitioned.inBatchDuplicateUrls) {
+            skippedDuplicates.push({
+              name: dupUrl,
+              url: dupUrl,
+              matchedName: 'Duplicate in pasted batch',
+            });
+          }
 
-        setImportProgress({ current: 0, total: finalParsed.length });
-        for (let i = 0; i < finalParsed.length; i++) {
-          const item = finalParsed[i];
-          if (!isDemoMode) {
+          if (partitioned.remainingText.trim()) {
+            const parsed = await parseMusicLinks(partitioned.remainingText, preferredAIModel);
+            if (Array.isArray(parsed)) {
+              candidates.push(
+                ...parsed.map(p => ({ ...p, aiAnalyzed: true }))
+              );
+            }
+          }
+        } else if (importType === 'playlists_sheet') {
+          const parsed = await parsePlaylistSpreadsheet(importLinks, preferredAIModel);
+          if (Array.isArray(parsed)) {
+            candidates.push(...parsed.map(p => ({ ...p, aiAnalyzed: false })));
+          }
+        } else if (importType === 'albums_sheet') {
+          const parsed = await parseAlbumSpreadsheet(importLinks, preferredAIModel);
+          if (Array.isArray(parsed)) {
+            candidates.push(...parsed.map(p => ({ ...p, aiAnalyzed: false })));
+          }
+        }
+      }
+
+      // Deduplicate parsed candidates against existing library items AND within the current batch
+      const itemsToAdd: any[] = [];
+      const seenPool: MusicItem[] = [...items];
+
+      for (const candidate of candidates) {
+        const duplicate = findDuplicateMusicItem(candidate, seenPool);
+        if (duplicate) {
+          skippedDuplicates.push({
+            name: candidate.name || candidate.url || 'Untitled',
+            type: candidate.type,
+            url: candidate.url,
+            matchedName: duplicate.name,
+          });
+          continue;
+        }
+        itemsToAdd.push(candidate);
+        seenPool.push({
+          ...candidate,
+          id: `pending_${itemsToAdd.length}`,
+          userId: user.uid,
+          tags: candidate.tags || [],
+          rating: candidate.rating || 0,
+          notes: candidate.notes || '',
+          createdAt: importTimestampIso,
+          updatedAt: importTimestampIso,
+        } as MusicItem);
+      }
+
+      setImportProgress({ current: 0, total: itemsToAdd.length });
+
+      if (itemsToAdd.length > 0) {
+        if (isDemoMode) {
+          const demoNewItems: MusicItem[] = itemsToAdd.map((item, i) => ({
+            ...item,
+            id: 'demo_' + Date.now() + '_' + Math.random().toString(36).substring(2, 7) + i,
+            userId: 'demo-guest',
+            tags: item.tags || [],
+            rating: item.rating || 0,
+            notes: item.notes || '',
+            importedAt: importTimestampIso,
+            createdAt: importTimestampIso,
+            updatedAt: importTimestampIso,
+          }));
+          const combined = [...demoNewItems, ...items];
+          setItems(combined);
+          try { localStorage.setItem('sonic_vault_demo_session_items', JSON.stringify(combined)); } catch (e) {}
+          setImportProgress({ current: itemsToAdd.length, total: itemsToAdd.length });
+        } else {
+          for (let i = 0; i < itemsToAdd.length; i++) {
+            const item = itemsToAdd[i];
             await addDoc(collection(db, path), deepCleanForFirestore({
               ...item,
               userId: user.uid,
               tags: item.tags || [],
               rating: item.rating || 0,
               notes: item.notes || '',
+              importedAt: importTimestampIso,
               createdAt: serverTimestamp(),
               updatedAt: serverTimestamp(),
-              aiAnalyzed: importType !== 'links' ? false : true
             }));
-          }
-          setImportProgress({ current: i + 1, total: finalParsed.length });
-        }
-      }
-
-      if (isDemoMode) {
-        let demoNewItems: MusicItem[] = [];
-        if (importType !== 'links' && importFile) {
-          const buffer = await importFile.arrayBuffer();
-          const workbook = XLSX.read(buffer);
-          const worksheet = workbook.Sheets[workbook.SheetNames[0]];
-          const jsonData = XLSX.utils.sheet_to_json(worksheet, { header: 1 }) as any[][];
-          const rows = jsonData.filter(row => row.some(cell => cell !== null && cell !== undefined && cell !== ''));
-          const firstRow = rows[0]?.map(c => String(c).toLowerCase()) || [];
-          const hasHeader = firstRow.some(c => c.includes('url') || c.includes('name') || c.includes('artist'));
-          const dataRows = hasHeader ? rows.slice(1) : rows;
-
-          for (let i = 0; i < dataRows.length; i++) {
-            const row = dataRows[i];
-            let item: any;
-            if (importType === 'playlists_sheet') {
-              item = {
-                url: String(row[0] || ''),
-                name: String(row[1] || 'Untitled Playlist'),
-                subtitle: String(row[2] || ''),
-                songCount: parseInt(String(row[3])) || 0,
-                durationSeconds: parseDurationRaw(row[4]),
-                creator: String(row[5] || ''),
-                creatorUrl: String(row[6] || ''),
-                relevance: parseInt(String(row[7])) || 0,
-                tags: row[8] ? String(row[8]).split(/[,;]/).map(t => t.trim()).filter(Boolean) : [],
-                type: 'playlist',
-                aiAnalyzed: false
-              };
-            } else {
-              item = {
-                releaseDate: String(row[0] || ''),
-                url: String(row[1] || ''),
-                imageUrl: String(row[2] || ''),
-                name: String(row[3] || 'Untitled Album'),
-                parentName: String(row[4] || ''),
-                artistUrl: String(row[5] || ''),
-                type: 'album',
-                tags: [],
-                aiAnalyzed: false
-              };
-            }
-            if (item.url) {
-              demoNewItems.push({
-                ...item,
-                id: 'demo_' + Date.now() + '_' + Math.random().toString(36).substring(2, 7) + i,
-                userId: 'demo-guest',
-                rating: 0,
-                notes: '',
-                createdAt: new Date().toISOString(),
-                updatedAt: new Date().toISOString()
-              });
-            }
-          }
-        } else {
-          for (let i = 0; i < finalParsed.length; i++) {
-            const item = finalParsed[i];
-            demoNewItems.push({
-              ...item,
-              id: 'demo_' + Date.now() + '_' + Math.random().toString(36).substring(2, 7) + i,
-              userId: 'demo-guest',
-              tags: item.tags || [],
-              rating: item.rating || 0,
-              notes: item.notes || '',
-              createdAt: new Date().toISOString(),
-              updatedAt: new Date().toISOString(),
-              aiAnalyzed: importType !== 'links' ? false : true
-            });
+            setImportProgress({ current: i + 1, total: itemsToAdd.length });
           }
         }
-        const combined = [...demoNewItems, ...items];
-        setItems(combined);
-        try { localStorage.setItem('sonic_vault_demo_session_items', JSON.stringify(combined)); } catch (e) {}
-      }
 
-      setImportModalOpen(false);
-      setImportLinks('');
-      setImportFile(null);
-      setImportProgress({ current: 0, total: 0 });
+        // Record the last time links/metadata were imported
+        setLastLinksImportAt(importTimestampIso);
+        try {
+          localStorage.setItem(`sonic_vault_last_links_import_${user.uid}`, importTimestampIso);
+          localStorage.setItem('sonic_vault_last_links_import_cached', importTimestampIso);
+        } catch (e) {}
+        saveUserSettings({ lastLinksImportAt: importTimestampIso });
+
+        setImportModalOpen(false);
+        setImportLinks('');
+        setImportFile(null);
+        setImportProgress({ current: 0, total: 0 });
+        setImportBanner({
+          addedCount: itemsToAdd.length,
+          skippedCount: skippedDuplicates.length,
+          importedAt: importTimestampIso,
+        });
+      } else {
+        // Nothing was added (all duplicates or empty parse) -> keep modal open and report why
+        setImportProgress({ current: 0, total: 0 });
+        setImportSummary({
+          addedCount: 0,
+          skippedDuplicates,
+          importedAt: importTimestampIso,
+        });
+      }
     } catch (error) {
       handleFirestoreError(error, OperationType.WRITE, path);
     } finally {
@@ -4867,9 +5038,10 @@ export default function App() {
 
       const isFilteringActive = selectedTags.length > 0 || searchQuery.trim() !== '' || activeTab !== 'all' || filters.songRange !== 'all' || filters.lengthRange !== 'all' || filters.relevanceRange !== 'all' || filters.familiarityRange !== 'all' || filters.creator !== 'all';
 
-      // An explicit "Listens" sort takes priority; otherwise relevance-first would bury it on the Excerpts tab.
-      const activeSortConfigs = isFilteringActive && sortConfigs[0]?.field !== 'listens'
-        ?[{ field: 'relevance', direction: 'desc' as const }, ...sortConfigs.filter(c => c.field !== 'relevance')]
+      // Respect the user's explicit sort order (e.g. Created, Listens, Alphabetical, Scrobbles);
+      // only fall back to relevance-first when filtering with no active sort configs.
+      const activeSortConfigs = sortConfigs.length === 0
+        ? (isFilteringActive ? [{ field: 'relevance', direction: 'desc' as const }] : [{ field: 'createdAt', direction: 'desc' as const }])
         : sortConfigs;
 
       for (const config of activeSortConfigs) {
@@ -4882,6 +5054,9 @@ export default function App() {
         } else if (config.field === 'lastFmPlaycount') {
           valA = getItemScrobbleCount(a, filters.timeframe);
           valB = getItemScrobbleCount(b, filters.timeframe);
+        } else if (config.field === 'createdAt') {
+          valA = parseFlexibleTimestamp(a.createdAt) ?? parseFlexibleTimestamp(a.importedAt) ?? 0;
+          valB = parseFlexibleTimestamp(b.createdAt) ?? parseFlexibleTimestamp(b.importedAt) ?? 0;
         } else if (config.field === 'relevance' && a.id in sortOverrides) {
           valA = sortOverrides[a.id].relevance;
         } else if (config.field === 'relevance' && b.id in sortOverrides) {
@@ -4972,9 +5147,10 @@ export default function App() {
   };
 
   const getSortIcon = (field: string) => {
-    const config = sortConfigs.find(c => c.field === field);
-    if (!config) return null;
-    return config.direction === 'asc' ? '↑' : '↓';
+    const idx = sortConfigs.findIndex(c => c.field === field);
+    if (idx === -1) return null;
+    const arrow = sortConfigs[idx].direction === 'asc' ? '↑' : '↓';
+    return sortConfigs.length > 1 ? `${idx + 1}${arrow}` : arrow;
   };
 
   const formatDuration = (seconds?: number) => {
@@ -5094,29 +5270,29 @@ export default function App() {
       <aside 
         className={cn(
           "hidden md:flex flex-col border-r border-brand-border sticky top-0 h-screen transition-all duration-300 z-30 shrink-0",
-          isSidebarCollapsed ? "w-20 p-3 items-center" : "w-64 p-6 space-y-8"
+          isSidebarCollapsed ? "w-16 p-2.5 items-center" : "w-56 p-4 space-y-6"
         )}
       >
-        <div className={cn("flex items-center w-full", isSidebarCollapsed ? "flex-col gap-4 justify-center" : "justify-between gap-3")}>
-          <div className={cn("flex items-center gap-3", isSidebarCollapsed && "justify-center")}>
-            <div className="h-8 w-8 bg-brand-accent rounded-lg flex items-center justify-center shrink-0">
-              <AudioWaveform className="h-5 w-5 text-white" />
+        <div className={cn("flex items-center w-full", isSidebarCollapsed ? "flex-col gap-3 justify-center" : "justify-between gap-2")}>
+          <div className={cn("flex items-center gap-2.5", isSidebarCollapsed && "justify-center")}>
+            <div className="h-7 w-7 bg-brand-accent rounded-lg flex items-center justify-center shrink-0">
+              <AudioWaveform className="h-4 w-4 text-white" />
             </div>
             {!isSidebarCollapsed && (
-              <span className="font-bold text-xl tracking-tight whitespace-nowrap overflow-hidden">Sonic Vault</span>
+              <span className="font-bold text-base tracking-tight whitespace-nowrap overflow-hidden">Sonic Vault</span>
             )}
           </div>
           <button
             type="button"
             onClick={toggleSidebar}
             title={isSidebarCollapsed ? "Expand Sidebar" : "Collapse Sidebar"}
-            className="p-1.5 rounded-lg text-brand-muted hover:text-brand-text hover:bg-brand-card transition-colors flex items-center justify-center shrink-0"
+            className="p-1 rounded-lg text-brand-muted hover:text-brand-text hover:bg-brand-card transition-colors flex items-center justify-center shrink-0"
           >
-            {isSidebarCollapsed ? <PanelLeftOpen className="h-5 w-5" /> : <PanelLeftClose className="h-5 w-5" />}
+            {isSidebarCollapsed ? <PanelLeftOpen className="h-4 w-4" /> : <PanelLeftClose className="h-4 w-4" />}
           </button>
         </div>
 
-        <nav className={cn("flex-1 space-y-2 w-full", isSidebarCollapsed && "mt-6")}>
+        <nav className={cn("flex-1 space-y-1 w-full", isSidebarCollapsed && "mt-4")}>
           {[
             { id: 'all', label: 'All Library', icon: Library },
             { id: 'artist', label: 'Artists', icon: UserIcon },
@@ -5131,27 +5307,27 @@ export default function App() {
               onClick={() => setActiveTab(tab.id as any)}
               title={isSidebarCollapsed ? tab.label : undefined}
               className={cn(
-                'w-full flex items-center rounded-xl transition-all',
-                isSidebarCollapsed ? 'justify-center p-3' : 'gap-3 px-4 py-3',
+                'w-full flex items-center rounded-lg text-xs transition-all',
+                isSidebarCollapsed ? 'justify-center p-2' : 'gap-2.5 px-2.5 py-2',
                 activeTab === tab.id ? 'bg-brand-accent text-white shadow-lg shadow-brand-accent/20' : 'text-brand-muted hover:bg-brand-card hover:text-brand-text'
               )}
             >
-              <tab.icon className="h-5 w-5 shrink-0" />
+              <tab.icon className="h-4 w-4 shrink-0" />
               {!isSidebarCollapsed && <span className="font-medium whitespace-nowrap">{tab.label}</span>}
             </button>
           ))}
         </nav>
 
-        <div className={cn("border-t border-brand-border space-y-2 w-full", isSidebarCollapsed ? "pt-4" : "pt-6")}>
+        <div className={cn("border-t border-brand-border space-y-1 w-full", isSidebarCollapsed ? "pt-3" : "pt-4")}>
           <button 
             onClick={() => exportData('all')} 
             title={isSidebarCollapsed ? "Export Data" : undefined}
             className={cn(
-              "w-full flex items-center text-brand-muted hover:text-brand-text transition-colors",
-              isSidebarCollapsed ? "justify-center p-3 rounded-xl hover:bg-brand-card" : "gap-3 px-4 py-3"
+              "w-full flex items-center rounded-lg text-xs font-medium text-brand-muted hover:text-brand-text hover:bg-brand-card/60 transition-colors",
+              isSidebarCollapsed ? "justify-center p-2" : "gap-2.5 px-2.5 py-2"
             )}
           >
-            <Download className="h-5 w-5 shrink-0" />
+            <Download className="h-4 w-4 shrink-0" />
             {!isSidebarCollapsed && <span>Export Data</span>}
           </button>
           {user && !isDemoMode && (
@@ -5159,11 +5335,11 @@ export default function App() {
               onClick={() => setShowPublishDemoModal(true)} 
               title={isSidebarCollapsed ? "Publish Public Demo Snapshot" : undefined}
               className={cn(
-                "w-full flex items-center text-emerald-400 hover:text-emerald-300 transition-colors",
-                isSidebarCollapsed ? "justify-center p-3 rounded-xl hover:bg-brand-card" : "gap-3 px-4 py-3"
+                "w-full flex items-center rounded-lg text-xs font-medium text-emerald-400 hover:text-emerald-300 hover:bg-brand-card/60 transition-colors",
+                isSidebarCollapsed ? "justify-center p-2" : "gap-2.5 px-2.5 py-2"
               )}
             >
-              <Globe className="h-5 w-5 shrink-0 text-emerald-400" />
+              <Globe className="h-4 w-4 shrink-0 text-emerald-400" />
               {!isSidebarCollapsed && <span>Publish Public Demo</span>}
             </button>
           )}
@@ -5172,11 +5348,11 @@ export default function App() {
               onClick={handleResetDemoData} 
               title={isSidebarCollapsed ? "Reset Demo Sandbox" : undefined}
               className={cn(
-                "w-full flex items-center text-amber-400 hover:text-amber-300 transition-colors",
-                isSidebarCollapsed ? "justify-center p-3 rounded-xl hover:bg-brand-card" : "gap-3 px-4 py-3"
+                "w-full flex items-center rounded-lg text-xs font-medium text-amber-400 hover:text-amber-300 hover:bg-brand-card/60 transition-colors",
+                isSidebarCollapsed ? "justify-center p-2" : "gap-2.5 px-2.5 py-2"
               )}
             >
-              <RotateCcw className="h-5 w-5 shrink-0 text-amber-400" />
+              <RotateCcw className="h-4 w-4 shrink-0 text-amber-400" />
               {!isSidebarCollapsed && <span>Reset Demo Data</span>}
             </button>
           )}
@@ -5184,11 +5360,11 @@ export default function App() {
             onClick={handleLogout} 
             title={isSidebarCollapsed ? (isDemoMode ? "Exit Demo" : "Sign Out") : undefined}
             className={cn(
-              "w-full flex items-center text-brand-muted hover:text-red-400 transition-colors",
-              isSidebarCollapsed ? "justify-center p-3 rounded-xl hover:bg-brand-card" : "gap-3 px-4 py-3"
+              "w-full flex items-center rounded-lg text-xs font-medium text-brand-muted hover:text-red-400 hover:bg-brand-card/60 transition-colors",
+              isSidebarCollapsed ? "justify-center p-2" : "gap-2.5 px-2.5 py-2"
             )}
           >
-            <LogOut className="h-5 w-5 shrink-0" />
+            <LogOut className="h-4 w-4 shrink-0" />
             {!isSidebarCollapsed && <span>{isDemoMode ? "Exit Demo" : "Sign Out"}</span>}
           </button>
         </div>
@@ -5209,26 +5385,26 @@ export default function App() {
               animate={{ x: 0 }}
               exit={{ x: '-100%' }}
               transition={{ type: 'spring', damping: 25, stiffness: 200 }}
-              className="w-72 bg-brand-bg border-r border-brand-border p-6 flex flex-col h-full space-y-8"
+              className="w-64 bg-brand-bg border-r border-brand-border p-4 flex flex-col h-full space-y-6"
               onClick={(e) => e.stopPropagation()}
             >
               <div className="flex items-center justify-between">
-                <div className="flex items-center gap-3">
-                  <div className="h-8 w-8 bg-brand-accent rounded-lg flex items-center justify-center">
-                    <AudioWaveform className="h-5 w-5 text-white" />
+                <div className="flex items-center gap-2.5">
+                  <div className="h-7 w-7 bg-brand-accent rounded-lg flex items-center justify-center">
+                    <AudioWaveform className="h-4 w-4 text-white" />
                   </div>
-                  <span className="font-bold text-xl tracking-tight">Sonic Vault</span>
+                  <span className="font-bold text-base tracking-tight">Sonic Vault</span>
                 </div>
                 <button
                   type="button"
                   onClick={() => setIsMobileMenuOpen(false)}
-                  className="p-1.5 rounded-lg text-brand-muted hover:text-brand-text hover:bg-brand-card"
+                  className="p-1 rounded-lg text-brand-muted hover:text-brand-text hover:bg-brand-card"
                 >
-                  <X className="h-5 w-5" />
+                  <X className="h-4 w-4" />
                 </button>
               </div>
 
-              <nav className="flex-1 space-y-2">
+              <nav className="flex-1 space-y-1">
                 {[
                   { id: 'all', label: 'All Library', icon: Library },
                   { id: 'artist', label: 'Artists', icon: UserIcon },
@@ -5245,47 +5421,47 @@ export default function App() {
                       setIsMobileMenuOpen(false);
                     }}
                     className={cn(
-                      'w-full flex items-center gap-3 px-4 py-3 rounded-xl transition-all',
+                      'w-full flex items-center gap-2.5 px-2.5 py-2 rounded-lg text-xs transition-all',
                       activeTab === tab.id ? 'bg-brand-accent text-white' : 'text-brand-muted hover:bg-brand-card hover:text-brand-text'
                     )}
                   >
-                    <tab.icon className="h-5 w-5" />
+                    <tab.icon className="h-4 w-4 shrink-0" />
                     <span className="font-medium">{tab.label}</span>
                   </button>
                 ))}
               </nav>
 
-              <div className="pt-6 border-t border-brand-border space-y-2">
+              <div className="pt-4 border-t border-brand-border space-y-1">
                 <button 
                   onClick={() => { exportData('all'); setIsMobileMenuOpen(false); }} 
-                  className="w-full flex items-center gap-3 px-4 py-3 text-brand-muted hover:text-brand-text transition-colors"
+                  className="w-full flex items-center gap-2.5 px-2.5 py-2 rounded-lg text-xs font-medium text-brand-muted hover:text-brand-text hover:bg-brand-card/60 transition-colors"
                 >
-                  <Download className="h-5 w-5" />
+                  <Download className="h-4 w-4 shrink-0" />
                   <span>Export Data</span>
                 </button>
                 {user && !isDemoMode && (
                   <button 
                     onClick={() => { setShowPublishDemoModal(true); setIsMobileMenuOpen(false); }} 
-                    className="w-full flex items-center gap-3 px-4 py-3 text-emerald-400 hover:text-emerald-300 transition-colors"
+                    className="w-full flex items-center gap-2.5 px-2.5 py-2 rounded-lg text-xs font-medium text-emerald-400 hover:text-emerald-300 hover:bg-brand-card/60 transition-colors"
                   >
-                    <Globe className="h-5 w-5" />
+                    <Globe className="h-4 w-4 shrink-0" />
                     <span>Publish Public Demo</span>
                   </button>
                 )}
                 {isDemoMode && (
                   <button 
                     onClick={() => { handleResetDemoData(); setIsMobileMenuOpen(false); }} 
-                    className="w-full flex items-center gap-3 px-4 py-3 text-amber-400 hover:text-amber-300 transition-colors"
+                    className="w-full flex items-center gap-2.5 px-2.5 py-2 rounded-lg text-xs font-medium text-amber-400 hover:text-amber-300 hover:bg-brand-card/60 transition-colors"
                   >
-                    <RotateCcw className="h-5 w-5" />
+                    <RotateCcw className="h-4 w-4 shrink-0" />
                     <span>Reset Demo Data</span>
                   </button>
                 )}
                 <button 
                   onClick={() => { handleLogout(); setIsMobileMenuOpen(false); }} 
-                  className="w-full flex items-center gap-3 px-4 py-3 text-brand-muted hover:text-red-400 transition-colors"
+                  className="w-full flex items-center gap-2.5 px-2.5 py-2 rounded-lg text-xs font-medium text-brand-muted hover:text-red-400 hover:bg-brand-card/60 transition-colors"
                 >
-                  <LogOut className="h-5 w-5" />
+                  <LogOut className="h-4 w-4 shrink-0" />
                   <span>{isDemoMode ? "Exit Demo" : "Sign Out"}</span>
                 </button>
               </div>
@@ -5475,8 +5651,15 @@ export default function App() {
                     <Volume2 className="h-3.5 w-3.5 shrink-0" />
                     <span>Upload Excerpt</span>
                   </Button>
-                  <Button onClick={() => setImportModalOpen(true)} className="px-2.5 py-1.5 text-xs flex items-center justify-center gap-1.5 whitespace-nowrap">
-                    <Plus className="h-3.5 w-3.5 shrink-0" />
+                  <Button
+                    onClick={() => {
+                      setImportSummary(null);
+                      setImportModalOpen(true);
+                    }}
+                    title={lastLinksImportAt ? `Last imported: ${formatLastImportTimestamp(lastLinksImportAt)}` : 'Import music links or spreadsheets'}
+                    className="px-2 py-1 text-[11px] flex items-center justify-center gap-1 whitespace-nowrap"
+                  >
+                    <Plus className="h-3 w-3 shrink-0" />
                     <span>Import Links</span>
                   </Button>
                 </div>
@@ -5484,13 +5667,59 @@ export default function App() {
             )}
 
             {activeTab !== 'excerpt' && (
-              <Button onClick={() => setImportModalOpen(true)} className="flex items-center gap-2 shrink-0">
-                <Plus className="h-5 w-5" />
-                <span>Import Links</span>
-              </Button>
+              <div className="flex flex-col items-end gap-1 shrink-0">
+                <Button
+                  onClick={() => {
+                    setImportSummary(null);
+                    setImportModalOpen(true);
+                  }}
+                  title={lastLinksImportAt ? `Last imported: ${formatLastImportTimestamp(lastLinksImportAt)}` : 'Import music links or spreadsheets'}
+                  className="px-2.5 py-1.5 text-xs flex items-center gap-1.5 shrink-0 whitespace-nowrap"
+                >
+                  <Plus className="h-3.5 w-3.5 shrink-0" />
+                  <span>Import Links</span>
+                </Button>
+                {lastLinksImportAt && (
+                  <span className="text-[9.5px] font-mono text-brand-muted flex items-center gap-1 px-1" title={`Last time links were imported: ${formatLastImportTimestamp(lastLinksImportAt)}`}>
+                    <Clock className="h-2.5 w-2.5 text-brand-accent" />
+                    <span>Last import: {formatImportedDateShort(lastLinksImportAt)}</span>
+                  </span>
+                )}
+              </div>
             )}
           </div>
         </header>
+
+        {/* Post-import feedback banner */}
+        <AnimatePresence>
+          {importBanner && (
+            <motion.div
+              initial={{ opacity: 0, y: -8 }}
+              animate={{ opacity: 1, y: 0 }}
+              exit={{ opacity: 0, y: -8 }}
+              className="mb-4 px-4 py-3 rounded-xl bg-emerald-500/10 border border-emerald-500/30 text-emerald-300 text-xs flex items-center justify-between gap-3"
+            >
+              <div className="flex items-center gap-2">
+                <Check className="h-4 w-4 text-emerald-400 shrink-0" />
+                <span>
+                  Imported <strong>{importBanner.addedCount}</strong> new {importBanner.addedCount === 1 ? 'item' : 'items'} ({formatImportedDateShort(importBanner.importedAt)}).
+                  {importBanner.skippedCount > 0 && (
+                    <span className="text-amber-300 ml-1.5">
+                      • Skipped {importBanner.skippedCount} duplicate{importBanner.skippedCount === 1 ? '' : 's'} already in your library.
+                    </span>
+                  )}
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setImportBanner(null)}
+                className="p-1 text-emerald-300/70 hover:text-white transition-colors cursor-pointer"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </motion.div>
+          )}
+        </AnimatePresence>
 
         {/* Search & Tags */}
         <section className="mb-8 space-y-4">
@@ -7558,6 +7787,15 @@ export default function App() {
                           </div>
                         );
                       })()}
+
+                      {/* Imported In Date */}
+                      <div
+                        className="mt-2 pt-1.5 border-t border-brand-border/20 flex items-center gap-1 text-[10px] font-mono text-brand-muted/80"
+                        title={formatImportedDateTooltip(item)}
+                      >
+                        <Calendar className="h-2.5 w-2.5 text-brand-accent/80 shrink-0" />
+                        <span className="truncate">{formatImportedDateLabel(item)}</span>
+                      </div>
                     </div>
                   </Card>
                 </motion.div>
@@ -7974,6 +8212,15 @@ export default function App() {
                           </div>
                         </div>
                       )}
+
+                      {/* Imported In Date (Compact) */}
+                      <div
+                        className="mt-auto pt-1 border-t border-brand-border/20 flex items-center gap-1 text-[9px] font-mono text-brand-muted/80"
+                        title={formatImportedDateTooltip(item)}
+                      >
+                        <Calendar className="h-2.5 w-2.5 text-brand-accent/80 shrink-0" />
+                        <span className="truncate">{formatImportedDateLabel(item)}</span>
+                      </div>
                     </div>
                   </Card>
                 </motion.div>
@@ -8184,6 +8431,15 @@ export default function App() {
                               <ExcerptBpmKeyBadge item={item} onUpdateItem={updateItem} compact />
                             </>
                           )}
+
+                          {/* Imported In Date in List View */}
+                          <span
+                            className="hidden xl:inline-flex items-center gap-1 text-[9.5px] font-mono text-brand-muted/80 bg-brand-bg/50 border border-brand-border/40 px-1.5 py-0.5 rounded shrink-0 whitespace-nowrap"
+                            title={formatImportedDateTooltip(item)}
+                          >
+                            <Calendar className="h-2.5 w-2.5 text-brand-accent/80 shrink-0" />
+                            <span>{formatImportedDateLabel(item)}</span>
+                          </span>
                         </div>
 
                         {/* Tags (split into two balanced, compact rows occupying minimal horizontal width) */}
@@ -8631,7 +8887,16 @@ export default function App() {
                 <X className="h-6 w-6" />
               </button>
               
-              <h2 className="text-2xl font-bold mb-2">Import Metadata</h2>
+              <h2 className="text-2xl font-bold mb-1.5">Import Metadata</h2>
+              <div className="mb-5 flex items-center gap-2 text-xs font-mono text-brand-muted bg-brand-bg/70 border border-brand-border/70 rounded-xl px-3 py-2">
+                <Clock className="h-3.5 w-3.5 text-brand-accent shrink-0" />
+                <span>
+                  Last imported links:{' '}
+                  <strong className="text-brand-text">
+                    {formatLastImportTimestamp(lastLinksImportAt)}
+                  </strong>
+                </span>
+              </div>
               
               <div className="mb-6">
                 <label className="text-[10px] font-bold text-brand-muted uppercase tracking-wider mb-2 block">AI Model Choice (Free Tier Fallback Enabled)</label>
@@ -8658,19 +8923,28 @@ export default function App() {
 
               <div className="flex bg-brand-bg rounded-xl p-1 mb-6 border border-brand-border">
                 <button 
-                  onClick={() => setImportType('links')}
+                  onClick={() => {
+                    setImportType('links');
+                    setImportSummary(null);
+                  }}
                   className={cn("flex-1 py-1 rounded-lg text-[10px] font-bold uppercase transition-all", importType === 'links' ? "bg-brand-accent text-white" : "text-brand-muted hover:text-brand-text")}
                 >
                   Links
                 </button>
                 <button 
-                  onClick={() => setImportType('playlists_sheet')}
+                  onClick={() => {
+                    setImportType('playlists_sheet');
+                    setImportSummary(null);
+                  }}
                   className={cn("flex-1 py-1 rounded-lg text-[10px] font-bold uppercase transition-all", importType === 'playlists_sheet' ? "bg-brand-accent text-white" : "text-brand-muted hover:border-brand-text")}
                 >
                   Playlists
                 </button>
                 <button 
-                  onClick={() => setImportType('albums_sheet')}
+                  onClick={() => {
+                    setImportType('albums_sheet');
+                    setImportSummary(null);
+                  }}
                   className={cn("flex-1 py-1 rounded-lg text-[10px] font-bold uppercase transition-all", importType === 'albums_sheet' ? "bg-brand-accent text-white" : "text-brand-muted hover:border-brand-text")}
                 >
                   Albums
@@ -8679,18 +8953,39 @@ export default function App() {
 
               {importType === 'links' ? (
                 <>
-                  <p className="text-brand-muted mb-6 text-sm">Paste playlist, artist, album, or track links. Gemini will analyze and categorize them.</p>
+                  <p className="text-brand-muted mb-4 text-sm">Paste playlist, artist, album, or track links. Existing items are automatically detected and skipped.</p>
                   <textarea
                     value={importLinks}
-                    onChange={(e) => setImportLinks(e.target.value)}
+                    onChange={(e) => {
+                      setImportLinks(e.target.value);
+                      if (importSummary) setImportSummary(null);
+                    }}
                     placeholder="https://open.spotify.com/playlist/..."
-                    className="w-full h-48 bg-brand-bg border border-brand-border rounded-2xl p-4 outline-none focus:border-brand-accent mb-6 resize-none font-mono text-sm"
+                    className="w-full h-44 bg-brand-bg border border-brand-border rounded-2xl p-4 outline-none focus:border-brand-accent mb-3 resize-none font-mono text-sm"
                   />
+                  {linkInputDuplicatePreview && (linkInputDuplicatePreview.preMatchedDuplicates.length > 0 || linkInputDuplicatePreview.inBatchDuplicateUrls.length > 0) && (
+                    <div className="mb-4 p-3 rounded-xl bg-amber-500/10 border border-amber-500/30 text-amber-200 text-xs flex items-start gap-2">
+                      <AlertTriangle className="h-4 w-4 text-amber-400 shrink-0 mt-0.5" />
+                      <div className="space-y-1 min-w-0">
+                        <p className="font-semibold">
+                          {linkInputDuplicatePreview.remainingText.trim() === ''
+                            ? `All ${linkInputDuplicatePreview.preMatchedDuplicates.length + linkInputDuplicatePreview.inBatchDuplicateUrls.length} detected link(s) are duplicates and will not be added.`
+                            : `${linkInputDuplicatePreview.preMatchedDuplicates.length} already in library${linkInputDuplicatePreview.inBatchDuplicateUrls.length > 0 ? ` + ${linkInputDuplicatePreview.inBatchDuplicateUrls.length} repeated in paste` : ''} (will be skipped).`}
+                        </p>
+                        {linkInputDuplicatePreview.preMatchedDuplicates.length > 0 && (
+                          <p className="text-[11px] text-amber-200/80 truncate">
+                            Matched: {linkInputDuplicatePreview.preMatchedDuplicates.slice(0, 3).map(d => d.matchedItem.name).join(', ')}
+                            {linkInputDuplicatePreview.preMatchedDuplicates.length > 3 ? ` +${linkInputDuplicatePreview.preMatchedDuplicates.length - 3} more` : ''}
+                          </p>
+                        )}
+                      </div>
+                    </div>
+                  )}
                 </>
               ) : (
                 <div className="mb-6 space-y-6">
                   <div className="space-y-2">
-                    <p className="text-brand-muted text-sm font-medium">Upload an Excel (.xlsx) file or paste data with these columns:</p>
+                    <p className="text-brand-muted text-sm font-medium">Upload an Excel (.xlsx) file or paste data with these columns (duplicates skipped):</p>
                     <div className="bg-brand-bg border border-brand-border rounded-lg p-2 text-[10px] text-brand-muted flex flex-wrap gap-x-3 gap-y-1 font-mono uppercase">
                       {importType === 'playlists_sheet' ? (
                         <><span>1. URL</span><span>2. Title</span><span>3. Subtitle</span><span>4. # Songs</span><span>5. Length</span><span>6. Creator</span><span>7. Creator URL</span><span>8. Relevance</span><span>9. Tags</span></>
@@ -8711,13 +9006,19 @@ export default function App() {
                         type="file" 
                         className="hidden" 
                         accept=".xlsx" 
-                        onChange={(e) => setImportFile(e.target.files?.[0] || null)}
+                        onChange={(e) => {
+                          setImportFile(e.target.files?.[0] || null);
+                          if (importSummary) setImportSummary(null);
+                        }}
                       />
                     </label>
                   ) : (
                     <div className="w-full h-48 border border-brand-accent bg-brand-accent/5 rounded-2xl p-6 flex flex-col items-center justify-center relative">
                       <button 
-                        onClick={() => setImportFile(null)}
+                        onClick={() => {
+                          setImportFile(null);
+                          setImportSummary(null);
+                        }}
                         className="absolute top-4 right-4 p-1 hover:bg-brand-accent/20 rounded-full transition-colors"
                       >
                         <X className="h-4 w-4" />
@@ -8735,10 +9036,40 @@ export default function App() {
 
                   <textarea
                     value={importLinks}
-                    onChange={(e) => setImportLinks(e.target.value)}
+                    onChange={(e) => {
+                      setImportLinks(e.target.value);
+                      if (importSummary) setImportSummary(null);
+                    }}
                     placeholder={importType === 'playlists_sheet' ? "URL\tTitle\tSubtitle\t#Songs\tLength\tCreator\tURL\tRel\tTags" : "Date\tURL\tImage\tAlbum\tArtist\tArtistURL"}
                     className="w-full h-32 bg-brand-bg border border-brand-border rounded-2xl p-4 outline-none focus:border-brand-accent resize-none font-mono text-sm"
                   />
+                </div>
+              )}
+
+              {importSummary && importSummary.addedCount === 0 && (
+                <div className="mb-5 p-3.5 rounded-2xl bg-amber-500/10 border border-amber-500/30 text-amber-200 text-xs space-y-2">
+                  <div className="flex items-center gap-2 font-bold text-amber-300">
+                    <AlertTriangle className="h-4 w-4 shrink-0" />
+                    <span>
+                      {importSummary.skippedDuplicates.length > 0
+                        ? `No new items added — ${importSummary.skippedDuplicates.length} duplicate${importSummary.skippedDuplicates.length === 1 ? '' : 's'} already in your library.`
+                        : 'No importable items were found in your input.'}
+                    </span>
+                  </div>
+                  {importSummary.skippedDuplicates.length > 0 && (
+                    <div className="max-h-28 overflow-y-auto space-y-1 pr-1">
+                      {importSummary.skippedDuplicates.map((dup, idx) => (
+                        <div key={idx} className="text-[11px] bg-black/25 rounded-lg px-2.5 py-1 flex items-center justify-between gap-2">
+                          <span className="truncate font-medium text-amber-100">{dup.name}</span>
+                          {dup.matchedName && dup.matchedName !== dup.name && (
+                            <span className="text-[10px] text-amber-300/80 shrink-0 truncate max-w-[140px]">
+                              matches "{dup.matchedName}"
+                            </span>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                  )}
                 </div>
               )}
               
