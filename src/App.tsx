@@ -31,6 +31,7 @@ import { ListenCountBadge, getItemListenEntries } from './components/ListenCount
 import { ExcerptUploadModal } from './components/ExcerptUploadModal';
 import { ListeningDashboard } from './components/ListeningDashboard';
 import { AudioSyncModal } from './components/AudioSyncModal';
+import { LibrarySearchInput } from './components/LibrarySearchInput';
 import { getClusterColor, CLUSTER_COLOR_PALETTE } from './lib/clusterColors';
 import { enrichArtistFromLastFm, enrichTrackFromLastFm, enrichAlbumFromLastFm, fetchItemArtwork, fetchArtistPicture, fetchAlbumCover, fetchTrackCover, getTimeframeShortLabel, getTimeframeFullLabel } from './lib/lastfm';
 import { getAudioBlob, saveAudioBlob, deleteAudioBlob, synthesizeDemoAudio, formatAudioDuration, formatPreciseTime, parseTimeToSeconds, getAudioKeyCandidates, getCanonicalAudioKey, getStoredAudioIds, saveAudioFile, getAudioDuration } from './lib/audioDb';
@@ -47,6 +48,8 @@ import {
 import * as XLSX from 'xlsx';
 import ReactMarkdown from 'react-markdown';
 import { INITIAL_DEMO_ITEMS, INITIAL_DEMO_CLUSTERS } from './data/demoDataset';
+
+const NAME_COLLATOR = new Intl.Collator(undefined, { sensitivity: 'base' });
 
 // --- Components ---
 
@@ -332,7 +335,7 @@ export const getExcerptArtistAndTrack = (item: MusicItem): { artist?: string; tr
   return { artist, track };
 };
 
-const ExcerptBpmKeyBadge = ({
+const ExcerptBpmKeyBadge = React.memo(({
   item,
   onUpdateItem,
   compact = false
@@ -475,9 +478,9 @@ const ExcerptBpmKeyBadge = ({
       <Pencil className="h-2 w-2 opacity-0 group-hover/bpmkey:opacity-70 ml-0.5" />
     </div>
   );
-};
+});
 
-const ItemClusterBadges = ({ 
+const ItemClusterBadges = React.memo(({ 
   item, 
   activeClusters, 
   viewMode,
@@ -840,7 +843,7 @@ const ItemClusterBadges = ({
       )}
     </div>
   );
-};
+});
 
 // --- App ---
 
@@ -863,18 +866,9 @@ export default function App() {
   const [showPublishDemoModal, setShowPublishDemoModal] = useState(false);
 
   const [activeTab, setActiveTab] = useState<ItemType | 'all' | 'dashboard'>('all');
-  const [searchInput, setSearchInput] = useState('');
   const [searchQuery, setSearchQuery] = useState('');
   const [visibleCount, setVisibleCount] = useState(50);
   const observerTargetRef = useRef<HTMLDivElement | null>(null);
-
-  // Debounce search query updates so keystrokes are 100% instant and non-blocking
-  useEffect(() => {
-    const timer = setTimeout(() => {
-      setSearchQuery(searchInput);
-    }, 120);
-    return () => clearTimeout(timer);
-  }, [searchInput]);
 
   const [selectedTags, setSelectedTags] = useState<string[]>([]);
   const [importModalOpen, setImportModalOpen] = useState(false);
@@ -1988,6 +1982,7 @@ export default function App() {
   };
 
   // Safe mutations wrapper for Demo Mode vs Live Firestore
+  const safeUpdateDocRef = useRef<((id: string, updates: any) => Promise<void>) | null>(null);
   const safeUpdateDoc = async (id: string, updates: any) => {
     const sanitizedUpdates = deepCleanForFirestore(updates);
 
@@ -2017,6 +2012,7 @@ export default function App() {
       handleFirestoreError(error, OperationType.UPDATE, path);
     }
   };
+  safeUpdateDocRef.current = safeUpdateDoc;
 
   const safeDeleteDoc = async (id: string) => {
     let effectiveDocId = id;
@@ -4429,14 +4425,17 @@ export default function App() {
     }
   };
 
-  const updateItem = async (id: string, updates: Partial<MusicItem>) => {
+  const itemsRef = useRef(items);
+  itemsRef.current = items;
+
+  const updateItem = useCallback(async (id: string, updates: Partial<MusicItem>) => {
     let targetDocId = id;
     let actualUpdates = updates;
 
     if (id.includes('__seg__')) {
       const [parentId, segId] = id.split('__seg__');
       targetDocId = parentId;
-      const parent = items.find(i => i.id === parentId);
+      const parent = itemsRef.current.find(i => i.id === parentId);
       if (parent) {
         let nextSegments = updates.segments ? [...updates.segments] : [...(parent.segments || [])];
         if (updates.name !== undefined || updates.comments !== undefined || updates.tags !== undefined) {
@@ -4454,8 +4453,10 @@ export default function App() {
       }
     }
 
-    await safeUpdateDoc(targetDocId, actualUpdates);
-  };
+    if (safeUpdateDocRef.current) {
+      await safeUpdateDocRef.current(targetDocId, actualUpdates);
+    }
+  }, []);
 
   const isLookingInto = (item: MusicItem): boolean => {
     if (!item || !item.tags || !Array.isArray(item.tags)) return false;
@@ -4856,89 +4857,183 @@ export default function App() {
     return Array.from(set).sort();
   }, [items]);
 
-  const filteredItems = useMemo(() => {
-    const cleanSearch = searchQuery.trim().toLowerCase();
-    const hasSearch = cleanSearch.length > 0;
-    const selectedTagsLower = selectedTags.map(t => t.toLowerCase().trim().replace(/^#/, ''));
-    const hasSelectedTags = selectedTagsLower.length > 0;
-    const lowPriorityTagsSet = new Set(lowPriorityTags.map(t => t.toLowerCase().trim().replace(/^#/, '')));
-
-    let baseItems = items;
-    if (activeTab === 'excerpt' && showIndividualExcerpts) {
-      baseItems = items.flatMap(item => {
-        if (item.type !== 'excerpt') return [item];
-        if (item.segments && item.segments.length > 0) {
-          return item.segments.map((seg, idx) => {
-            const segDuration = Math.max(0, Math.round((seg.endTime - seg.startTime) * 1000) / 1000);
-            // An excerpt-specific artist overrides the card's linked artist
-            const segArtistOverrides: Partial<MusicItem> = seg.artistName?.trim()
-              ? { linkedArtistName: seg.artistName.trim(), linkedArtistId: seg.artistId }
-              : {};
-            const { artist, track } = getExcerptArtistAndTrack({ ...item, ...segArtistOverrides });
-            const artistTrackLabel = track && artist && track !== artist ? `${artist} • ${track}` : (track || artist || item.parentName || '');
-            const combinedTags = Array.from(new Set([...(seg.tags || []), ...(item.tags || [])]));
-            return {
-              ...item,
-              id: `${item.id}__seg__${seg.id}`,
-              name: seg.name || `Excerpt ${idx + 1}`,
-              parentName: item.name || artistTrackLabel,
-              subtitle: `${formatPreciseTime(seg.startTime)} - ${formatPreciseTime(seg.endTime)}${artistTrackLabel ? ` • ${artistTrackLabel}` : ''}`,
-              ...segArtistOverrides,
-              startTime: seg.startTime,
-              endTime: seg.endTime,
-              durationSeconds: segDuration,
-              audioDuration: item.audioDuration || item.durationSeconds,
-              activeSegmentId: seg.id,
-              originalSegmentId: seg.id,
-              parentItemId: item.id,
-              audioStorageKey: item.audioStorageKey || item.id,
-              comments: seg.comments || item.comments,
-              tags: combinedTags,
-              isIndividualExcerpt: true,
-            } as MusicItem;
-          });
+  const globalTagSourceMap = useMemo(() => {
+    const map: Record<string, 'llm' | 'manual' | 'lastfm'> = {};
+    for (const item of items) {
+      if (!item.tags || item.tags.length === 0) continue;
+      for (const rawTag of item.tags) {
+        if (!rawTag) continue;
+        const clean = rawTag.toLowerCase().trim().replace(/^#/, '');
+        if (!clean) continue;
+        const src = getTagSource(item, clean);
+        const prev = map[clean];
+        if (src === 'lastfm') {
+          map[clean] = 'lastfm';
+        } else if (src === 'manual' && prev !== 'lastfm') {
+          map[clean] = 'manual';
+        } else if (!prev) {
+          map[clean] = src;
         }
-        return [{
-          ...item,
-          audioStorageKey: item.audioStorageKey || item.id,
-          isIndividualExcerpt: true,
-        }];
+      }
+    }
+    return map;
+  }, [items]);
+
+  const pendingAnalysisCount = useMemo(() => {
+    if (activeTab === 'dashboard') return 0;
+    let count = 0;
+    for (const item of items) {
+      if (item.type === activeTab && !item.aiAnalyzed) count++;
+    }
+    return count;
+  }, [items, activeTab]);
+
+  // Expand excerpt segments only when items/tab/toggle change (never on search typing)
+  const excerptExpandedItems = useMemo(() => {
+    if (activeTab !== 'excerpt' || !showIndividualExcerpts) return items;
+    return items.flatMap(item => {
+      if (item.type !== 'excerpt') return [item];
+      if (item.segments && item.segments.length > 0) {
+        return item.segments.map((seg, idx) => {
+          const segDuration = Math.max(0, Math.round((seg.endTime - seg.startTime) * 1000) / 1000);
+          const segArtistOverrides: Partial<MusicItem> = seg.artistName?.trim()
+            ? { linkedArtistName: seg.artistName.trim(), linkedArtistId: seg.artistId }
+            : {};
+          const { artist, track } = getExcerptArtistAndTrack({ ...item, ...segArtistOverrides });
+          const artistTrackLabel = track && artist && track !== artist ? `${artist} • ${track}` : (track || artist || item.parentName || '');
+          const combinedTags = Array.from(new Set([...(seg.tags || []), ...(item.tags || [])]));
+          return {
+            ...item,
+            id: `${item.id}__seg__${seg.id}`,
+            name: seg.name || `Excerpt ${idx + 1}`,
+            parentName: item.name || artistTrackLabel,
+            subtitle: `${formatPreciseTime(seg.startTime)} - ${formatPreciseTime(seg.endTime)}${artistTrackLabel ? ` • ${artistTrackLabel}` : ''}`,
+            ...segArtistOverrides,
+            startTime: seg.startTime,
+            endTime: seg.endTime,
+            durationSeconds: segDuration,
+            audioDuration: item.audioDuration || item.durationSeconds,
+            activeSegmentId: seg.id,
+            originalSegmentId: seg.id,
+            parentItemId: item.id,
+            audioStorageKey: item.audioStorageKey || item.id,
+            comments: seg.comments || item.comments,
+            tags: combinedTags,
+            isIndividualExcerpt: true,
+          } as MusicItem;
+        });
+      }
+      return [{
+        ...item,
+        audioStorageKey: item.audioStorageKey || item.id,
+        isIndividualExcerpt: true,
+      }];
+    });
+  }, [items, activeTab, showIndividualExcerpts]);
+
+  // Precompute normalized search strings, tag sets, and sort fields once per item update
+  const itemMetaMap = useMemo(() => {
+    const map = new Map<string, {
+      searchText: string;
+      tagSet: Set<string>;
+      ownTags: string[];
+      createdAtTs: number;
+      listenCount: number;
+      starLevel: number;
+      isLooking: boolean;
+    }>();
+
+    for (const item of excerptExpandedItems) {
+      const searchParts: string[] = [];
+      if (item.name) searchParts.push(item.name);
+      if (item.parentName) searchParts.push(item.parentName);
+      if (item.creator) searchParts.push(item.creator);
+      if (item.linkedArtistName) searchParts.push(item.linkedArtistName);
+      if (item.linkedTrackName) searchParts.push(item.linkedTrackName);
+      if (item.audioFileName) searchParts.push(item.audioFileName);
+      if (item.comments) searchParts.push(item.comments);
+      if (!item.isIndividualExcerpt && item.segments) {
+        for (const seg of item.segments) {
+          if (seg.name) searchParts.push(seg.name);
+          if (seg.artistName) searchParts.push(seg.artistName);
+          if (seg.comments) searchParts.push(seg.comments);
+          if (seg.tags) {
+            for (const t of seg.tags) {
+              if (t) searchParts.push(t);
+            }
+          }
+        }
+      }
+
+      const ownTags: string[] = [];
+      const tagSet = new Set<string>();
+      if (item.tags) {
+        for (const t of item.tags) {
+          if (!t) continue;
+          const clean = t.toLowerCase().trim().replace(/^#/, '');
+          if (clean) {
+            ownTags.push(clean);
+            tagSet.add(clean);
+          }
+        }
+      }
+      if (!item.isIndividualExcerpt && item.segments) {
+        for (const seg of item.segments) {
+          if (!seg.tags) continue;
+          for (const t of seg.tags) {
+            if (!t) continue;
+            const clean = t.toLowerCase().trim().replace(/^#/, '');
+            if (clean) tagSet.add(clean);
+          }
+        }
+      }
+
+      map.set(item.id, {
+        searchText: searchParts.join('\u0000').toLowerCase(),
+        tagSet,
+        ownTags,
+        createdAtTs: parseFlexibleTimestamp(item.createdAt) ?? parseFlexibleTimestamp(item.importedAt) ?? 0,
+        listenCount: getItemListenEntries(item).length,
+        starLevel: getStarLevel(item),
+        isLooking: tagSet.has('looking-into') || tagSet.has('lookinginto'),
       });
     }
 
-    return baseItems.filter(item => {
+    return map;
+  }, [excerptExpandedItems]);
+
+  const filteredItems = useMemo(() => {
+    const cleanSearch = searchQuery.trim().toLowerCase();
+    const hasSearch = cleanSearch.length > 0;
+    const searchTerms = hasSearch ? cleanSearch.split(/\s+/).filter(Boolean) : [];
+    const singleSearchTerm = searchTerms.length === 1 ? searchTerms[0] : '';
+    const selectedTagsLower = selectedTags.map(t => t.toLowerCase().trim().replace(/^#/, '')).filter(Boolean);
+    const hasSelectedTags = selectedTagsLower.length > 0;
+    const lowPriorityTagsSet = new Set(lowPriorityTags.map(t => t.toLowerCase().trim().replace(/^#/, '')));
+
+    const matched = excerptExpandedItems.filter(item => {
       if (activeTab !== 'all' && item.type !== activeTab) return false;
 
+      const meta = itemMetaMap.get(item.id);
+
       if (hasSearch) {
-        const matchFound = 
-          (item.name && item.name.toLowerCase().includes(cleanSearch)) || 
-          (item.parentName && item.parentName.toLowerCase().includes(cleanSearch)) ||
-          (item.creator && item.creator.toLowerCase().includes(cleanSearch)) ||
-          (item.linkedArtistName && item.linkedArtistName.toLowerCase().includes(cleanSearch)) ||
-          (item.linkedTrackName && item.linkedTrackName.toLowerCase().includes(cleanSearch)) ||
-          (item.audioFileName && item.audioFileName.toLowerCase().includes(cleanSearch)) ||
-          (item.comments && item.comments.toLowerCase().includes(cleanSearch)) ||
-          (!item.isIndividualExcerpt && item.segments && item.segments.some(seg => 
-            (seg.name && seg.name.toLowerCase().includes(cleanSearch)) ||
-            (seg.artistName && seg.artistName.toLowerCase().includes(cleanSearch)) ||
-            (seg.comments && seg.comments.toLowerCase().includes(cleanSearch)) ||
-            (seg.tags && seg.tags.some(t => t.toLowerCase().includes(cleanSearch)))
-          ));
-        if (!matchFound) return false;
+        const haystack = meta ? meta.searchText : '';
+        if (searchTerms.length <= 1) {
+          if (!haystack.includes(singleSearchTerm || cleanSearch)) return false;
+        } else {
+          if (!haystack.includes(cleanSearch) && !searchTerms.every(term => haystack.includes(term))) {
+            return false;
+          }
+        }
       }
 
       if (hasSelectedTags) {
-        const itemTags = (item.isIndividualExcerpt
-          ? (item.tags || [])
-          : Array.from(new Set([
-              ...(item.tags || []),
-              ...((item.segments || []).flatMap(seg => seg.tags || []))
-            ]))
-        ).map(tag => tag.toLowerCase().trim().replace(/^#/, ''));
+        const tagSet = meta?.tagSet;
+        if (!tagSet || tagSet.size === 0) return false;
         if (tagMatchStrategy === 'and') {
-          if (!selectedTagsLower.every(t => itemTags.includes(t))) return false;
+          if (!selectedTagsLower.every(t => tagSet.has(t))) return false;
         } else {
-          if (!selectedTagsLower.some(t => itemTags.includes(t))) return false;
+          if (!selectedTagsLower.some(t => tagSet.has(t))) return false;
         }
       }
       
@@ -5002,69 +5097,81 @@ export default function App() {
       }
 
       return true;
-    }).sort((a, b) => {
-      // Low priority tag check
-      if (lowPriorityTagsSet.size > 0) {
-        const lowA = (a.tags || []).some(t => lowPriorityTagsSet.has(t.toLowerCase().trim().replace(/^#/, ''))) ? 1 : 0;
-        const lowB = (b.tags || []).some(t => lowPriorityTagsSet.has(t.toLowerCase().trim().replace(/^#/, ''))) ? 1 : 0;
-        if (lowA !== lowB) {
-          return lowA - lowB;
-        }
-      }
+    });
 
-      // Tier priority calculation
-      if (prioritizeStarSearchFirst) {
-        const getItemTier = (item: MusicItem) => {
-          let starLvl = getStarLevel(item);
+    if (matched.length <= 1) return matched;
+
+    const isFilteringActive = selectedTags.length > 0 || hasSearch || activeTab !== 'all' || filters.songRange !== 'all' || filters.lengthRange !== 'all' || filters.relevanceRange !== 'all' || filters.familiarityRange !== 'all' || filters.creator !== 'all';
+
+    const activeSortConfigs = sortConfigs.length === 0
+      ? (isFilteringActive ? [{ field: 'relevance', direction: 'desc' as const }] : [{ field: 'createdAt', direction: 'desc' as const }])
+      : sortConfigs;
+
+    const hasLowPriority = lowPriorityTagsSet.size > 0;
+    const sortKeyCache = new Map<string, { low: number; tier: number }>();
+
+    if (hasLowPriority || prioritizeStarSearchFirst) {
+      for (const item of matched) {
+        const meta = itemMetaMap.get(item.id);
+        let low = 0;
+        if (hasLowPriority && meta) {
+          for (const t of meta.ownTags) {
+            if (lowPriorityTagsSet.has(t)) {
+              low = 1;
+              break;
+            }
+          }
+        }
+        let tier = 4;
+        if (prioritizeStarSearchFirst) {
+          let starLvl = meta ? meta.starLevel : getStarLevel(item);
           if (item.id in sortOverrides && sortOverrides[item.id].favoriteLevel !== undefined) {
             starLvl = sortOverrides[item.id].favoriteLevel;
           }
           const isFav = starLvl > 0;
-          const isLook = isLookingInto(item);
+          const isLook = meta ? meta.isLooking : false;
+          if (isFav && isLook) tier = 1;
+          else if (isFav && !isLook) tier = 2;
+          else if (!isFav && isLook) tier = 3;
+        }
+        sortKeyCache.set(item.id, { low, tier });
+      }
+    }
 
-          if (isFav && isLook) return 1;
-          if (isFav && !isLook) return 2;
-          if (!isFav && isLook) return 3;
-          return 4;
-        };
-
-        const tierA = getItemTier(a);
-        const tierB = getItemTier(b);
-
-        if (tierA !== tierB) {
-          return tierA - tierB;
+    return matched.sort((a, b) => {
+      if (hasLowPriority || prioritizeStarSearchFirst) {
+        const keyA = sortKeyCache.get(a.id)!;
+        const keyB = sortKeyCache.get(b.id)!;
+        if (hasLowPriority && keyA.low !== keyB.low) {
+          return keyA.low - keyB.low;
+        }
+        if (prioritizeStarSearchFirst && keyA.tier !== keyB.tier) {
+          return keyA.tier - keyB.tier;
         }
       }
 
-      const isFilteringActive = selectedTags.length > 0 || searchQuery.trim() !== '' || activeTab !== 'all' || filters.songRange !== 'all' || filters.lengthRange !== 'all' || filters.relevanceRange !== 'all' || filters.familiarityRange !== 'all' || filters.creator !== 'all';
-
-      // Respect the user's explicit sort order (e.g. Created, Listens, Alphabetical, Scrobbles);
-      // only fall back to relevance-first when filtering with no active sort configs.
-      const activeSortConfigs = sortConfigs.length === 0
-        ? (isFilteringActive ? [{ field: 'relevance', direction: 'desc' as const }] : [{ field: 'createdAt', direction: 'desc' as const }])
-        : sortConfigs;
+      const metaA = itemMetaMap.get(a.id);
+      const metaB = itemMetaMap.get(b.id);
 
       for (const config of activeSortConfigs) {
         let valA: any = a[config.field as keyof MusicItem];
         let valB: any = b[config.field as keyof MusicItem];
 
         if (config.field === 'listens') {
-          valA = getItemListenEntries(a).length;
-          valB = getItemListenEntries(b).length;
+          valA = metaA ? metaA.listenCount : 0;
+          valB = metaB ? metaB.listenCount : 0;
         } else if (config.field === 'lastFmPlaycount') {
           valA = getItemScrobbleCount(a, filters.timeframe);
           valB = getItemScrobbleCount(b, filters.timeframe);
         } else if (config.field === 'createdAt') {
-          valA = parseFlexibleTimestamp(a.createdAt) ?? parseFlexibleTimestamp(a.importedAt) ?? 0;
-          valB = parseFlexibleTimestamp(b.createdAt) ?? parseFlexibleTimestamp(b.importedAt) ?? 0;
-        } else if (config.field === 'relevance' && a.id in sortOverrides) {
-          valA = sortOverrides[a.id].relevance;
-        } else if (config.field === 'relevance' && b.id in sortOverrides) {
-          valB = sortOverrides[b.id].relevance;
-        } else if (config.field === 'favoriteLevel' && a.id in sortOverrides) {
-          valA = sortOverrides[a.id].favoriteLevel;
-        } else if (config.field === 'favoriteLevel' && b.id in sortOverrides) {
-          valB = sortOverrides[b.id].favoriteLevel;
+          valA = metaA ? metaA.createdAtTs : 0;
+          valB = metaB ? metaB.createdAtTs : 0;
+        } else if (config.field === 'relevance') {
+          if (a.id in sortOverrides) valA = sortOverrides[a.id].relevance;
+          if (b.id in sortOverrides) valB = sortOverrides[b.id].relevance;
+        } else if (config.field === 'favoriteLevel') {
+          if (a.id in sortOverrides) valA = sortOverrides[a.id].favoriteLevel;
+          if (b.id in sortOverrides) valB = sortOverrides[b.id].favoriteLevel;
         }
 
         if (valA === undefined || valA === null) valA = typeof valB === 'number' ? 0 : '';
@@ -5074,13 +5181,13 @@ export default function App() {
           if (valA < valB) return config.direction === 'asc' ? -1 : 1;
           if (valA > valB) return config.direction === 'asc' ? 1 : -1;
         } else if (typeof valA === 'string' && typeof valB === 'string') {
-          const res = valA.localeCompare(valB);
+          const res = NAME_COLLATOR.compare(valA, valB);
           if (res !== 0) return config.direction === 'asc' ? res : -res;
         }
       }
       return 0;
     });
-  }, [items, activeTab, searchQuery, selectedTags, tagMatchStrategy, filters, lowPriorityTags, prioritizeStarSearchFirst, sortOverrides, sortConfigs, showIndividualExcerpts]);
+  }, [excerptExpandedItems, itemMetaMap, activeTab, searchQuery, selectedTags, tagMatchStrategy, filters, lowPriorityTags, prioritizeStarSearchFirst, sortOverrides, sortConfigs]);
 
   // Infinite scroll intersection observer & scroll listener for continuous progressive loading
   useEffect(() => {
@@ -5773,29 +5880,11 @@ export default function App() {
             </Button>
           </div>
 
-          <div className="relative">
-            <Search className="absolute left-3.5 top-1/2 -translate-y-1/2 h-4 w-4 text-brand-muted pointer-events-none" />
-            <input
-              type="text"
-              placeholder="Search by name, artist, album, creator..."
-              value={searchInput}
-              onChange={(e) => setSearchInput(e.target.value)}
-              className="w-full bg-brand-card border border-brand-border rounded-xl py-2 pl-9 pr-9 focus:border-brand-accent outline-none transition-all text-sm"
-            />
-            {searchInput && (
-              <button
-                type="button"
-                onClick={() => {
-                  setSearchInput('');
-                  setSearchQuery('');
-                }}
-                className="absolute right-3 top-1/2 -translate-y-1/2 p-1 text-brand-muted hover:text-brand-text rounded-full hover:bg-brand-bg transition-colors cursor-pointer"
-                title="Clear search"
-              >
-                <X className="h-3.5 w-3.5" />
-              </button>
-            )}
-          </div>
+          <LibrarySearchInput
+            value={searchQuery}
+            onCommit={setSearchQuery}
+            placeholder="Search by name, artist, album, creator..."
+          />
 
           {/* Range Filters for Playlists */}
           {activeTab === 'playlist' && (
@@ -5887,12 +5976,12 @@ export default function App() {
             </div>
           )}
 
-          {items.some(i => i.type === activeTab && !i.aiAnalyzed) && selectedIds.length === 0 && !isPendingBannerDismissed && (
+          {pendingAnalysisCount > 0 && selectedIds.length === 0 && !isPendingBannerDismissed && (
             <div className="flex items-center justify-between p-4 bg-orange-500/10 border border-orange-500/20 rounded-2xl transition-all">
               <div className="flex items-center gap-3">
                 <div className="h-2 w-2 rounded-full bg-orange-500 animate-pulse" />
                 <span className="text-sm font-medium text-orange-500">
-                  {items.filter(i => i.type === activeTab && !i.aiAnalyzed).length} {activeTab}s pending analysis
+                  {pendingAnalysisCount} {activeTab}s pending analysis
                 </span>
               </div>
               <div className="flex items-center gap-2">
@@ -6375,43 +6464,29 @@ export default function App() {
                       </div>
                     </div>
 
-                    {/* Active Filter Indicator Banner for Clusters Mode */}
-                    {selectedTags.length > 0 && (
-                      <div className="bg-brand-accent/10 border border-brand-accent/35 rounded-xl px-4 py-2.5 text-xs flex items-center justify-between text-brand-accent font-semibold animate-fadeIn shrink-0">
-                        <div className="flex items-center gap-2">
-                          <Filter className="h-4 w-4 text-brand-accent animate-pulse" />
-                          <span>Active Filter: Showing <strong className="text-brand-text font-bold">{filteredItems.length}</strong> of <strong className="text-brand-text font-bold">{items.length}</strong> total library items matching your selections.</span>
-                        </div>
-                        <button
-                          onClick={() => setSelectedTags([])}
-                          className="text-xs hover:underline text-brand-muted hover:text-brand-accent font-bold cursor-pointer"
-                        >
-                          Clear Filters
-                        </button>
-                      </div>
-                    )}
+                    {tagsExpanded && (
+                      <>
+                        {/* Active Filter Indicator Banner for Clusters Mode */}
+                        {selectedTags.length > 0 && (
+                          <div className="bg-brand-accent/10 border border-brand-accent/35 rounded-xl px-4 py-2.5 text-xs flex items-center justify-between text-brand-accent font-semibold animate-fadeIn shrink-0">
+                            <div className="flex items-center gap-2">
+                              <Filter className="h-4 w-4 text-brand-accent animate-pulse" />
+                              <span>Active Filter: Showing <strong className="text-brand-text font-bold">{filteredItems.length}</strong> of <strong className="text-brand-text font-bold">{items.length}</strong> total library items matching your selections.</span>
+                            </div>
+                            <button
+                              onClick={() => setSelectedTags([])}
+                              className="text-xs hover:underline text-brand-muted hover:text-brand-accent font-bold cursor-pointer"
+                            >
+                              Clear Filters
+                            </button>
+                          </div>
+                        )}
 
-                    {/* UNIFIED CLUSTERS GRID */}
-                    {(() => {
-                      const currentClusters = aiClusters || getLocalClusters(allTags).filter(c => c.name !== "Other Curation Tags");
-                      
-                      // Dynamically calculate "Other Curation Tags" based on what is not mapped
-                      const mappedTagsSet = new Set<string>();
-                      currentClusters.forEach(c => {
-                        c.tags.forEach(t => mappedTagsSet.add(t.toLowerCase()));
-                      });
-                      const uncategorizedTags = allTags.filter(tag => !mappedTagsSet.has(tag.toLowerCase()));
-                      
-                      const displayClusters = [...currentClusters];
-                      if (uncategorizedTags.length > 0) {
-                        displayClusters.push({
-                          name: "Other Curation Tags",
-                          description: "Uncategorized custom hashtags and niche descriptors in your music vault",
-                          tags: uncategorizedTags,
-                          category: "genre",
-                          isOtherCurationTags: true
-                        } as any);
-                      }
+                        {/* UNIFIED CLUSTERS GRID */}
+                        {(() => {
+                          const displayClusters = activeClusters.map(c =>
+                            c.name === "Other Curation Tags" ? { ...c, isOtherCurationTags: true } : c
+                          );
 
                       if (displayClusters.length === 0) {
                         return (
@@ -6660,7 +6735,7 @@ export default function App() {
                               <div className="flex flex-wrap gap-x-2 gap-y-2 font-sans py-0.5">
                                 {visibleTags.map(tag => {
                                   const isLow = lowPriorityTags.includes(tag.toLowerCase());
-                                  const tagSrc = getGlobalTagSource(items, tag);
+                                  const tagSrc = globalTagSourceMap[tag] || 'manual';
                                   return (
                                     <div key={tag} className="flex group/tag relative my-1">
                                       <button
@@ -6863,10 +6938,12 @@ export default function App() {
                         </div>
                       );
                     })()}
+                      </>
+                    )}
                   </div>
 
                   {/* MASTER / CLUSTER VIEW CLEAR FILTERS BUTTON */}
-                  {selectedTags.length > 0 && (
+                  {tagsExpanded && selectedTags.length > 0 && (
                     <div className="flex pt-2 justify-center">
                       <button 
                         onClick={() => setSelectedTags([])} 
@@ -6883,9 +6960,9 @@ export default function App() {
                   "flex flex-wrap gap-x-2 gap-y-2.5 py-1.5 transition-all duration-300",
                   tagsExpanded ? "max-h-[2000px] opacity-100 pt-4" : "max-h-[48px] opacity-90 overflow-hidden"
                 )}>
-                  {allTags.map(tag => {
+                  {(tagsExpanded ? allTags : allTags.slice(0, 24)).map(tag => {
                     const isLow = lowPriorityTags.includes(tag.toLowerCase());
-                    const tagSrc = getGlobalTagSource(items, tag);
+                    const tagSrc = globalTagSourceMap[tag] || 'manual';
                     return (
                       <div key={tag} className="flex group/tag relative my-1">
                         <button
@@ -7331,23 +7408,18 @@ export default function App() {
         </section>
 
         {/* Grid / List Visualization Modes */}
-        <AnimatePresence mode="popLayout">
+        <div>
           {itemViewMode === 'cards' ? (
             /* Cards View (Standard cards - 4 per row) */
-            <motion.div 
+            <div 
               key="cards-view"
-              layout
               className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-4"
             >
               {visibleItems.map((item, index) => {
                 const rankDisplay = scrobbleRankMap[item.id] ?? item.rank ?? (index + 1);
                 return (
-                <motion.div
+                <div
                   key={item.id}
-                  layout
-                  initial={{ opacity: 0, scale: 0.9 }}
-                  animate={{ opacity: 1, scale: 1 }}
-                  exit={{ opacity: 0, scale: 0.9 }}
                   className={cn(
                     "group relative transition-all hover:z-30",
                     selectedIds.includes(item.id) ? "translate-y-[-4px]" : ""
@@ -7798,26 +7870,21 @@ export default function App() {
                       </div>
                     </div>
                   </Card>
-                </motion.div>
+                </div>
                 );
               })}
-            </motion.div>
+            </div>
           ) : itemViewMode === 'small-cards' ? (
             /* Small Cards View (75% larger than before) */
-            <motion.div 
+            <div 
               key="small-cards-view"
-              layout
               className="grid grid-cols-1 xs:grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 gap-4"
             >
               {visibleItems.map((item, index) => {
                 const rankDisplay = scrobbleRankMap[item.id] ?? item.rank ?? (index + 1);
                 return (
-                <motion.div
+                <div
                   key={item.id}
-                  layout
-                  initial={{ opacity: 0, scale: 0.9 }}
-                  animate={{ opacity: 1, scale: 1 }}
-                  exit={{ opacity: 0, scale: 0.9 }}
                   className={cn(
                     "group relative transition-all hover:z-30",
                     selectedIds.includes(item.id) ? "scale-[1.02]" : ""
@@ -8223,26 +8290,21 @@ export default function App() {
                       </div>
                     </div>
                   </Card>
-                </motion.div>
+                </div>
                 );
               })}
-            </motion.div>
+            </div>
           ) : (
             /* List View */
-            <motion.div 
+            <div 
               key="list-view"
-              layout
               className="flex flex-col space-y-1.5"
             >
               {visibleItems.map((item, index) => {
                 const rankDisplay = scrobbleRankMap[item.id] ?? item.rank ?? (index + 1);
                 return (
-                <motion.div
+                <div
                   key={item.id}
-                  layout
-                  initial={{ opacity: 0, y: 5 }}
-                  animate={{ opacity: 1, y: 0 }}
-                  exit={{ opacity: 0, y: 5 }}
                   className="group relative hover:z-30"
                 >
                   <Card 
@@ -8601,12 +8663,12 @@ export default function App() {
                       )}
                     </div>
                   </Card>
-                </motion.div>
+                </div>
                 );
               })}
-            </motion.div>
+            </div>
           )}
-        </AnimatePresence>
+        </div>
 
         {/* Infinite Scroll Continuous Loading Sentinel & Progress */}
         {filteredItems.length > 0 && (
